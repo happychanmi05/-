@@ -1,0 +1,175 @@
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.keys import Keys
+from webdriver_manager.chrome import ChromeDriverManager
+import gspread
+from google.oauth2.service_account import Credentials
+import time
+
+# 구글 시트 연결
+creds = Credentials.from_service_account_file(
+    'kidaristudio-groupware-88f423478298.json',
+    scopes=['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
+)
+gc = gspread.authorize(creds)
+sheet = gc.open_by_url("https://docs.google.com/spreadsheets/d/13undxhian9fjJ61cxqmbVXJbgYEAWLHykfmGzFnKNV0/edit")
+직무시트 = sheet.worksheet("직무교육")
+도서시트 = sheet.worksheet("도서교육")
+
+# 기존 저장된 문서번호 가져오기 (중복 방지)
+기존문서번호 = set()
+기존직무 = 직무시트.col_values(4)  # 문서번호 컬럼
+기존도서 = 도서시트.col_values(4)
+기존문서번호.update(기존직무)
+기존문서번호.update(기존도서)
+기존문서번호.discard("문서번호")  # 헤더 제거
+print(f"기존 저장된 문서번호 {len(기존문서번호)}개 확인!")
+
+# 헤더가 없으면 추가
+if not 기존직무:
+    직무시트.append_row(["기안자", "소속", "작성일", "문서번호", "교육명", "교육기관 및 장소", "교육기간", "비용", "교육형태", "팀", "성명", "강의URL", "교육내용"])
+if not 기존도서:
+    도서시트.append_row(["기안자", "소속", "작성일", "문서번호", "도서명", "저자", "출판사", "금액"])
+
+# 브라우저 열기
+options = webdriver.ChromeOptions()
+options.add_experimental_option("detach", True)
+driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+
+# 로그인
+driver.get("https://portal.kidaristudio.com/")
+time.sleep(3)
+driver.find_element(By.CSS_SELECTOR, "input[placeholder='계정']").send_keys("여기에 아이디 입력")
+pw = driver.find_element(By.CSS_SELECTOR, "input[type='password']")
+pw.click()
+driver.execute_script("arguments[0].value = '여기에 비밀번호 입력';", pw)
+pw.send_keys(Keys.ENTER)
+time.sleep(3)
+
+검색URL = "https://portal.kidaristudio.com/app/approval/search?stype=simple&type=approval&keyword=%EA%B5%90%EC%9C%A1+%EC%8B%A0%EC%B2%AD&fromDate=1970-01-01T00%3A00%3A00.000%2B09%3A00&toDate=2099-12-31T23%3A59%3A59.000%2B09%3A00&page=0&offset=20"
+driver.get(검색URL)
+time.sleep(3)
+
+def 문서읽기(driver):
+    직무 = {}
+    도서목록 = []
+    rows = driver.find_elements(By.CSS_SELECTOR, "table tr")
+    for row in rows:
+        cells = row.find_elements(By.TAG_NAME, "td")
+        if len(cells) >= 2:
+            키 = cells[0].text.strip()
+            값 = cells[1].text.strip()
+            if 키 == "기안자":
+                직무["기안자"] = 값
+            elif 키 == "소속":
+                직무["소속"] = 값
+            elif 키 == "작성일":
+                직무["작성일"] = 값
+            elif 키 == "문서번호":
+                직무["문서번호"] = 값
+            elif 키 == "교 육 명":
+                직무["교육명"] = 값
+            elif 키 == "교육기관 및 장소":
+                직무["교육기관 및 장소"] = 값
+            elif 키 == "교육 기간":
+                직무["교육기간"] = 값.replace("\n(교육 시작일로 부터 최대 3개월)", "").strip()
+            elif 키 == "비용":
+                직무["비용"] = 값
+            elif 키 == "교육형태":
+                직무["교육형태"] = 값
+            elif 키 == "팀":
+                직무["팀"] = 값
+            elif 키 == "성명":
+                직무["성명"] = 값
+            elif 키 == "강의 URL":
+                직무["강의URL"] = 값
+            elif 키 == "교육 내용":
+                직무["교육내용"] = 값
+        if len(cells) == 5:
+            no = cells[0].text.strip()
+            도서명 = cells[1].text.strip()
+            저자 = cells[2].text.strip()
+            출판사 = cells[3].text.strip()
+            금액 = cells[4].text.strip()
+            if 도서명 and 도서명 != "도서명" and no not in ["No.", "총 계", ""]:
+                도서목록.append({"도서명": 도서명, "저자": 저자, "출판사": 출판사, "금액": 금액})
+    return 직무, 도서목록
+
+# 전체 페이지 순회
+페이지 = 0
+
+while True:
+    페이지URL = 검색URL.replace("page=0", f"page={페이지}")
+    driver.get(페이지URL)
+    time.sleep(2)
+    rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
+
+    if not rows:
+        print("더 이상 문서 없음, 종료!")
+        break
+
+    print(f"\n=== {페이지+1} 페이지 ({len(rows)}개 문서) ===")
+    총개수 = len(rows)
+
+    for i in range(총개수):
+        driver.get(페이지URL)
+        time.sleep(2)
+        rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
+
+        if i >= len(rows):
+            continue
+
+        결재양식 = rows[i].find_elements(By.TAG_NAME, "td")
+        if len(결재양식) > 1 and "교육" not in 결재양식[1].text:
+            print(f"  → 교육신청 아님, 건너뜀")
+            continue
+
+        # 문서번호 미리 확인해서 중복이면 건너뜀
+        문서번호미리보기 = 결재양식[5].text.strip() if len(결재양식) > 5 else ""
+        if 문서번호미리보기 and 문서번호미리보기 in 기존문서번호:
+            print(f"  → 이미 저장된 문서, 건너뜀: {문서번호미리보기}")
+            continue
+
+        subject_td = rows[i].find_element(By.CSS_SELECTOR, "td.subject a")
+        driver.execute_script("arguments[0].click();", subject_td)
+        time.sleep(3)
+
+        직무, 도서목록 = 문서읽기(driver)
+
+        if 직무.get("교육명"):
+            직무시트.append_row([
+                직무.get("기안자", ""),
+                직무.get("소속", ""),
+                직무.get("작성일", ""),
+                직무.get("문서번호", ""),
+                직무.get("교육명", ""),
+                직무.get("교육기관 및 장소", ""),
+                직무.get("교육기간", ""),
+                직무.get("비용", ""),
+                직무.get("교육형태", ""),
+                직무.get("팀", ""),
+                직무.get("성명", ""),
+                직무.get("강의URL", ""),
+                직무.get("교육내용", "")
+            ])
+            기존문서번호.add(직무.get("문서번호", ""))
+            print(f"  → 직무교육 저장: {직무.get('교육명')}")
+
+        for 도서 in 도서목록:
+            도서시트.append_row([
+                직무.get("기안자", ""),
+                직무.get("소속", ""),
+                직무.get("작성일", ""),
+                직무.get("문서번호", ""),
+                도서.get("도서명", ""),
+                도서.get("저자", ""),
+                도서.get("출판사", ""),
+                도서.get("금액", "")
+            ])
+            기존문서번호.add(직무.get("문서번호", ""))
+            print(f"  → 도서교육 저장: {도서.get('도서명')}")
+
+    페이지 += 1
+
+print("===== 완료! 구글 시트 확인해보세요 🎉 =====")
